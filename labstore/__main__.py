@@ -15,8 +15,11 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="打印每条 HTTP 请求日志")
+    parser.add_argument("--fd-limit", type=int, default=0,
+                        help="把进程文件描述符软上限设为该值（0 表示不调整）")
     args = parser.parse_args()
-    serve(args.data_dir, args.host, args.port, verbose=args.verbose)
+    serve(args.data_dir, args.host, args.port, verbose=args.verbose,
+          fd_limit=args.fd_limit)
 
 
 if __name__ == "__main__":

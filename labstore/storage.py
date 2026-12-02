@@ -12,8 +12,13 @@
 - 所有状态变更顺序为「数据落盘 fsync -> 改写 registry 原子替换」，
   重启时以 registry 为准，截断多出的上传尾巴、清理孤儿文件。
 - 下载会话只记录「已确认偏移」，读取一律从当前 blobs 流式取块。
-- GC 删除的是所有会话都已确认过的完整块；正在读取的块已被打开，
-  POSIX unlink 不影响已打开的文件句柄，因此回收与读写可并行。
+- 进行中的读在内存里登记「块区间预留」（active_reads），读期间每块
+  惰性打开、读完即关，整条流同时只持有一个 fd：任意大范围读都不会
+  耗尽文件描述符，多个大范围读可重叠。
+- 回收与读通过 reclaim_lock 在每块的短临界区内互斥：被预留的块跳过
+  （本轮回收在该处暂停、游标不前移），未预留的可回收块照常 unlink；
+  读不参与 gc_lock，回收再慢也不会阻塞新读开始。客户端断连即释放预留，
+  下一轮回收便可删除此前为该读保留的块。
 """
 
 from __future__ import annotations
@@ -71,6 +76,13 @@ class LocalStore:
         self.gc_path = os.path.join(self.data_dir, "gc.json")
         self.lock = threading.RLock()       # 保护内存状态与 registry 写
         self.gc_lock = threading.Lock()     # 同一时刻只跑一轮回收
+        # 只覆盖「登记/撤销读预留」与「逐块检查并 unlink」的短临界区。
+        # 读绝不在 gc_lock 上等待，因此长耗时回收（含每块延迟）不阻塞新读。
+        self.reclaim_lock = threading.Lock()
+        # 读 id -> (vid, 起始块, 结束块(含))：进行中的读对该块区间的预留。
+        # 纯内存状态：读不是可持久化资源，进程重启后客户端凭已确认偏移续读。
+        self.active_reads: dict[str, tuple[str, int, int]] = {}
+        self._read_seq = 0
         self.registry = self._empty_registry()
 
     # ------------------------------------------------------------------ 初始化
@@ -131,15 +143,14 @@ class LocalStore:
                     elif name.endswith(".part") and p not in known_parts:
                         self._rmtree(p)
 
-            # 4. 回收游标指向的版本若已不存在则丢弃游标。
-            if os.path.exists(self.gc_path):
-                try:
-                    with open(self.gc_path, "r", encoding="utf-8") as fh:
-                        cursor = json.load(fh)
-                    if cursor.get("vid") not in live_vids:
-                        os.unlink(self.gc_path)
-                except (OSError, ValueError):
-                    pass
+            # 4. 回收游标里指向的版本若已不存在则丢弃对应条目；全部悬空则删文件。
+            cursors = self._load_gc_cursor()
+            if cursors is not None:
+                live = {v: n for v, n in cursors.items() if v in live_vids}
+                if live:
+                    self._save_gc_cursor(live)
+                else:
+                    self._rmtree(self.gc_path)
 
             self._save_locked()
 
@@ -376,12 +387,24 @@ class LocalStore:
             self.registry["sessions"].pop(sid)
             self._save_locked()
 
+    def _block_pinned_locked(self, vid: str, index: int) -> bool:
+        """调用方须持有 reclaim_lock：该块是否被某个进行中的读预留。"""
+        for r_vid, first, last in self.active_reads.values():
+            if r_vid == vid and first <= index <= last:
+                return True
+        return False
+
     def read_session(self, sid: str, start: int, end_inclusive: int):
         """生成 (块流迭代器, 总长度)。调用方在锁外消费迭代器。
 
-        请求区间内的所有块在返回前就打开并持有 fd：之后即使 GC 把这些
-        块 unlink，已打开的句柄仍可读完（POSIX 语义），从而保证
-        「已经开始的读取可照常完成」与回收真正并行。
+        读开始时只在内存登记区间预留（reclaim_lock 短临界区），不预开
+        任何数据块；流式传输时逐块惰性 open、读完立即 close，整条流同时
+        只占用一个 fd —— 因此 96 MiB 这种 96 块的大范围读在 fd 软上限
+        64 下也能并发重叠，且回收不会因等待读而阻塞新读。
+
+        预留保证：读所覆盖的块在其存活期间不会被 GC unlink；慢读开始后
+        即使会话确认点推进、甚至会话被关闭，本读仍逐字节可读。客户端
+        断连或读完时生成器关闭，预留随即在 finally 中释放。
         """
         with self.lock:
             s = self._get_session(sid)
@@ -401,54 +424,76 @@ class LocalStore:
         length = end - start + 1
         first_idx = start // BLOCK_SIZE
         last_idx = end // BLOCK_SIZE
-        handles: list = []
-        # 与 GC 的删除段互斥：要么 pin fd 先完成（之后 unlink 不影响已打开句柄），
-        # 要么 GC 先完成（本请求随后按最新确认点重新校验/续读）。
-        # 必须在 self.lock 之外获取，避免与 run_gc 的加锁顺序形成死锁。
-        with self.gc_lock:
-            for idx in range(first_idx, last_idx + 1):
-                try:
-                    handles.append(open(self._block_path(vid, idx), "rb"))
-                except FileNotFoundError:
-                    raise Gone("请求的块已被回收，请按最新确认偏移续读", 410)
+
+        # 与 GC 的逐块删除在 reclaim_lock 内互斥：要么预留先登记（GC 跳过
+        # 这些块），要么 unlink 先完成（下面 open 抛 FileNotFoundError，按
+        # 最新确认点续读）。临界区只做登记，不做 IO，读不会被回收延迟拖住。
+        with self.reclaim_lock:
+            self._read_seq += 1
+            read_id = f"r{self._read_seq}"
+            self.active_reads[read_id] = (vid, first_idx, last_idx)
 
         def stream():
             pos = start
             remaining = length
+            idx = first_idx
             try:
-                for fh in handles:
+                while remaining > 0:
                     block_start = pos % BLOCK_SIZE
                     take = min(remaining, BLOCK_SIZE - block_start)
-                    fh.seek(block_start)
-                    while take > 0:
-                        chunk = fh.read(min(1 << 16, take))
-                        if not chunk:
-                            raise Conflict("版本数据块不完整", 500)
-                        yield chunk
-                        take -= len(chunk)
-                        remaining -= len(chunk)
-                        pos += len(chunk)
+                    # 每次只打开当前块：fd 占用与版本大小解耦。
+                    try:
+                        fh = open(self._block_path(vid, idx), "rb")
+                    except FileNotFoundError:
+                        raise Gone(
+                            "请求的块已被回收，请按最新确认偏移续读", 410)
+                    try:
+                        fh.seek(block_start)
+                        while take > 0:
+                            chunk = fh.read(min(1 << 16, take))
+                            if not chunk:
+                                raise Conflict("版本数据块不完整", 500)
+                            yield chunk
+                            take -= len(chunk)
+                            remaining -= len(chunk)
+                            pos += len(chunk)
+                    finally:
+                        fh.close()
+                    idx += 1
             finally:
-                for fh in handles:
-                    fh.close()
+                with self.reclaim_lock:
+                    self.active_reads.pop(read_id, None)
 
         return stream, length
 
     # ------------------------------------------------------------------ 回收
 
     def _load_gc_cursor(self) -> dict | None:
+        """载入回收游标。
+
+        现行格式为 ``{"cursors": {vid: next_block, ...}}``：每个退役版本
+        各自记录续做位置，多个退役版本并存、且某版本因读预留暂停时，
+        其他版本的进度不会被覆盖。兼容旧的单版本扁平格式
+        ``{"vid": ..., "next_block": ...}``。
+        """
         if not os.path.exists(self.gc_path):
             return None
         try:
             with open(self.gc_path, "r", encoding="utf-8") as fh:
-                return json.load(fh)
+                raw = json.load(fh)
         except (OSError, ValueError):
             return None
+        if isinstance(raw, dict) and isinstance(raw.get("cursors"), dict):
+            return {v: int(n) for v, n in raw["cursors"].items()
+                    if isinstance(v, str)}
+        if isinstance(raw, dict) and "vid" in raw:
+            return {raw["vid"]: int(raw.get("next_block", 0))}
+        return None
 
-    def _save_gc_cursor(self, vid: str, next_block: int) -> None:
+    def _save_gc_cursor(self, cursors: dict) -> None:
         tmp = self.gc_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"vid": vid, "next_block": next_block}, fh)
+            json.dump({"cursors": dict(cursors)}, fh)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, self.gc_path)
@@ -483,55 +528,102 @@ class LocalStore:
     def run_gc(self, per_block_delay: float = 0.0, progress=None) -> dict:
         """跑一轮回收。可与上传/下载并行，可崩溃后续做。
 
+        回收从不阻塞新读：gc_lock 只保证同一时刻一轮回收，逐块的
+        「预留检查 + unlink」在 reclaim_lock 短临界区内完成，读登记预留
+        同样只进该临界区。被进行中的读预留的可回收块本轮跳过（回收在
+        该处暂停、游标不前移），同版本里未被该读覆盖、满足回收条件的
+        块仍在本轮释放；读结束（含客户端断连）后下一轮从游标续删。
+
         progress: 可选回调 (vid, deleted_blocks)，测试用来在中途杀进程。
         """
         with self.gc_lock:
             with self.lock:
                 plan = self.gc_plan_locked()
-            cursor = self._load_gc_cursor()
+            cursors = self._load_gc_cursor() or {}
             deleted_total = 0
             freed_bytes = 0
 
+            # 先处理「有进行中的读」的退役版本：它们可能在本轮暂停并留下
+            # 游标，先落盘可保证即便处理后续版本时崩溃，暂停点也不丢。
+            def has_active_read(vid: str) -> bool:
+                return any(r_vid == vid
+                           for r_vid, _f, _l in self.active_reads.values())
+
+            plan.sort(key=lambda it: 0 if has_active_read(it["vid"]) else 1)
+
             for item in plan:
                 vid = item["vid"]
-                safe_to, blocks = item["safe_to"], item["blocks"]
+                safe_to = item["safe_to"]
                 vdir = os.path.join(self.blobs_dir, vid)
 
                 # 阶段一：逐块删除已确认前缀，每块落盘游标，崩溃可续做。
-                start_block = 0
-                if cursor and cursor.get("vid") == vid:
-                    start_block = min(cursor.get("next_block", 0), safe_to)
+                start_block = min(cursors.get(vid, 0), safe_to)
+                # 本轮遇到的第一个被读预留的块：该版本游标停在它前面，
+                # 其后未预留的块仍继续删除，下一轮再从该块重试。
+                pinned_stop: int | None = None
                 for idx in range(start_block, safe_to):
                     bp = self._block_path(vid, idx)
-                    if os.path.exists(bp):
-                        os.unlink(bp)
-                        freed_bytes += BLOCK_SIZE
-                        deleted_total += 1
-                    # 每删一块都持久化游标：崩溃重启后从下一块继续。
-                    self._save_gc_cursor(vid, idx + 1)
+                    with self.reclaim_lock:
+                        pinned = self._block_pinned_locked(vid, idx)
+                        if not pinned and os.path.exists(bp):
+                            os.unlink(bp)
+                            freed_bytes += BLOCK_SIZE
+                            deleted_total += 1
+                    if pinned:
+                        if pinned_stop is None:
+                            pinned_stop = idx
+                        # 块被进行中的读预留：跳过它，继续回收后面未预留
+                        # 的块；不推进该版本游标越过它，保证崩溃后不漏删。
+                        if progress is not None:
+                            progress(vid, idx)
+                        continue
+                    # 每删一块都持久化该版本游标：崩溃重启后从下一块继续。
+                    # 遇到预留块后该版本游标固定停在该块，不再前移。
+                    if pinned_stop is None:
+                        cursors[vid] = idx + 1
+                        self._save_gc_cursor(cursors)
                     if per_block_delay:
                         threading.Event().wait(per_block_delay)
                     if progress is not None:
                         progress(vid, idx + 1)
-                cursor = None
+                if pinned_stop is None:
+                    # 本版本阶段一顺利走完：清除它的游标（其他版本不受影响）。
+                    cursors.pop(vid, None)
+                else:
+                    # 回收在预留块处暂停：显式落盘该版本暂停点供下一轮续做。
+                    cursors[vid] = pinned_stop
+                self._save_gc_cursor(cursors)
 
                 # 阶段二：无会话引用（或都确认到末尾）后，清掉边界外的残余，
                 # 例如不足 1 MiB 的最后一个短块；随后移除空目录与游标。
                 # 崩溃在本阶段：重启后该版本已无会话，delete_all 仍为真，
-                # 会重新走到这里把残余清干净。
+                # 会重新走到这里把残余清干净。仍被读预留的块跳过，读结束后
+                # 的下一轮回收再清。
                 if item["delete_all"] and os.path.isdir(vdir):
-                    if os.path.exists(self.gc_path):
-                        os.unlink(self.gc_path)
-                        _fsync_dir(self.data_dir)
+                    remaining_pinned = False
                     for name in os.listdir(vdir):
                         p = os.path.join(vdir, name)
-                        if os.path.isfile(p):
-                            freed_bytes += os.path.getsize(p)
-                            os.unlink(p)
-                            deleted_total += 1
-                    if not os.listdir(vdir):
+                        if not os.path.isfile(p):
+                            continue
+                        idx = int(name)
+                        with self.reclaim_lock:
+                            pinned = self._block_pinned_locked(vid, idx)
+                            if not pinned:
+                                freed_bytes += os.path.getsize(p)
+                                os.unlink(p)
+                                deleted_total += 1
+                        if pinned:
+                            remaining_pinned = True
+                    if not remaining_pinned and not os.listdir(vdir):
                         os.rmdir(vdir)
                         _fsync_dir(self.blobs_dir)
+                    cursors.pop(vid, None)
+                    self._save_gc_cursor(cursors)
+
+            # 所有退役版本都处理完且无暂停：移除游标文件。
+            if not cursors and os.path.exists(self.gc_path):
+                os.unlink(self.gc_path)
+                _fsync_dir(self.data_dir)
 
             return {"deleted_blocks": deleted_total,
                     "freed_bytes": freed_bytes}
@@ -553,9 +645,17 @@ class LocalStore:
     def snapshot(self) -> dict:
         """供管理接口查看的只读状态摘要。"""
         with self.lock:
-            return json.loads(json.dumps({
+            snap = json.loads(json.dumps({
                 "objects": self.registry["objects"],
                 "versions": self.registry["versions"],
                 "uploads": list(self.registry["uploads"].values()),
                 "sessions": list(self.registry["sessions"].values()),
             }))
+        # 单独获取 reclaim_lock，不与 self.lock 嵌套，避免锁序耦合。
+        with self.reclaim_lock:
+            snap["active_reads"] = [
+                {"read": rid, "vid": vid, "first_block": first,
+                 "last_block": last}
+                for rid, (vid, first, last) in sorted(self.active_reads.items())
+            ]
+        return snap

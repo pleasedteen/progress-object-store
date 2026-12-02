@@ -130,6 +130,7 @@ class _Handler(BaseHTTPRequestHandler):
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             qs = parse_qs(parsed.query)
+            self._parsed_qs = qs
             parts = [unquote(p) for p in path.split("/") if p]
 
             if method == "GET" and path == "/healthz":
@@ -181,6 +182,16 @@ class _Handler(BaseHTTPRequestHandler):
 
             if method == "POST" and path == "/gc":
                 return self._run_gc(qs)
+
+            # 自测钩子：释放一个命名慢读挂起点（仅回环、无鉴权模型下使用）。
+            # 用 setdefault 与流共享同一 Event：释放先到也会把该事件置位，
+            # 之后流 setdefault 取到的就是已 set 的事件而立即通过。
+            if (method == "POST" and len(parts) == 4
+                    and parts[0] == "admin" and parts[1] == "holds"
+                    and parts[3] == "release"):
+                self.server.slow_holds.setdefault(
+                    parts[2], threading.Event()).set()
+                return self._empty_response(204)
 
             raise StoreError(f"无此路由: {method} {path}", 404)
         except StoreError as exc:
@@ -241,6 +252,14 @@ class _Handler(BaseHTTPRequestHandler):
         info = self.store.session_status(sid)
         start, end = self._parse_range(info["size"])
         stream, length = self.store.read_session(sid, start, end)
+        # 自测钩子：?slow=秒 让该流在块边界处慢下来，保证整个回收周期内
+        # 读预留都存活（生产请求不带该参数，行为完全不变）。
+        slow = 0.0
+        if "slow" in self._parsed_qs:
+            try:
+                slow = max(0.0, min(float(self._parsed_qs["slow"][0]), 30.0))
+            except ValueError:
+                slow = 0.0
         self.send_response(206)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Content-Length", str(length))
@@ -249,12 +268,36 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Version-Id", info["vid"])
         self.send_header("Confirm-Offset", info["confirmed"])
         self.end_headers()
+        gen = stream()
         try:
-            for chunk in stream():
+            held = False
+            chunk_index = 0
+            for chunk in gen:
                 self.wfile.write(chunk)
+                # 自测钩子：在第一个 1 MiB 边界挂起，直到命名事件被释放
+                # （POST /admin/holds/<name>/release）或达到 ?slow 上限，
+                # 从而把读预留稳定保持在整个回收周期内，又不放大耗时。
+                if slow and not held and chunk_index % 16 == 15:
+                    self.wfile.flush()
+                    name = self._parsed_qs.get("hold", [None])[0]
+                    # 与释放端用 setdefault 取同一个 Event：无论流先到还是
+                    # 释放请求先到，等待与放行都作用在同一对象上，避免流拿到
+                    # None 后落入无法被外部释放的匿名等待。
+                    if name:
+                        event = self.server.slow_holds.setdefault(
+                            name, threading.Event())
+                        event.wait(timeout=slow)
+                    else:
+                        threading.Event().wait(slow)
+                    held = True
+                chunk_index += 1
         except (BrokenPipeError, ConnectionResetError):
             # 客户端断线：已读字节是否确认由客户端决定，服务端状态不受影响。
             pass
+        finally:
+            # 显式关闭生成器，触发其 finally 释放读预留；否则下一轮回收
+            # 要等到生成器被 GC 时才能删掉为此读保留的块。
+            gen.close()
 
     def _confirm_session(self, sid: str):
         offset = self._header_int("Confirm-Offset")
@@ -282,9 +325,27 @@ class LabHTTPServer(ThreadingHTTPServer):
         super().__init__(addr, _Handler)
         self.store = store
         self.verbose = verbose
+        # 自测用的命名挂起点：name -> threading.Event（set 即放行慢读）。
+        self.slow_holds: dict[str, threading.Event] = {}
 
 
-def serve(data_dir: str, host: str, port: int, verbose: bool = False) -> int:
+def _apply_fd_limit(limit: int) -> None:
+    """把本进程文件描述符软上限压到 limit（仅在不高于硬上限时生效）。
+
+    用于在小描述符预算下验证流式读不会随版本大小囤积 fd。
+    """
+    if limit <= 0:
+        return
+    import resource
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY and limit > hard:
+        limit = hard
+    resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+
+
+def serve(data_dir: str, host: str, port: int, verbose: bool = False,
+          fd_limit: int = 0) -> int:
+    _apply_fd_limit(fd_limit)
     store = LocalStore.open(data_dir)
     httpd = LabHTTPServer((host, port), store, verbose=verbose)
     if port == 0:
