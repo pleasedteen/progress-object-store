@@ -50,6 +50,18 @@ class Gone(StoreError):
     status = 410
 
 
+class ShortBody(StoreError):
+    """客户端声明的 Content-Length 与实际收到的字节数不符。"""
+
+    status = 400
+
+
+class WriteFault(StoreError):
+    """本地可控的写盘故障（模拟磁盘满/IO 错误），用于故障演练。"""
+
+    status = 507
+
+
 def _fsync_dir(path: str) -> None:
     fd = os.open(path, os.O_RDONLY)
     try:
@@ -71,6 +83,13 @@ class LocalStore:
         self.gc_path = os.path.join(self.data_dir, "gc.json")
         self.lock = threading.RLock()       # 保护内存状态与 registry 写
         self.gc_lock = threading.Lock()     # 同一时刻只跑一轮回收
+        # 每个进行中的上传一把锁：PATCH 流式写盘在锁外进行，只占自己那把锁，
+        # 因此一个 64 MiB 上传在传输期间不会阻塞其他对象的 HEAD/complete。
+        self.upload_locks: dict[str, threading.Lock] = {}
+        # 可控故障注入（仅内存态，重启即失效）：
+        # {"patch_fail_after": int | None}，对下一次 PATCH 写入达到该字节数后
+        # 抛出 WriteFault，模拟只写成功一部分；触发一次后自动清除。
+        self.faults: dict = {"patch_fail_after": None}
         self.registry = self._empty_registry()
 
     # ------------------------------------------------------------------ 初始化
@@ -220,7 +239,54 @@ class LocalStore:
                         "version": uid}
             raise NotFound(f"upload {uid} 不存在", 404)
 
+    def _upload_lock(self, uid: str) -> threading.Lock:
+        # upload_locks 只在 self.lock 下增删；这里由调用方已持锁或做惰性创建。
+        lk = self.upload_locks.get(uid)
+        if lk is None:
+            lk = threading.Lock()
+            self.upload_locks[uid] = lk
+        return lk
+
+    def set_fault(self, patch_fail_after: int | None) -> dict:
+        with self.lock:
+            self.faults["patch_fail_after"] = patch_fail_after
+            return dict(self.faults)
+
     def patch_upload(self, uid: str, offset: int, data: bytes) -> dict:
+        """一次性小分段写入（保留给测试/轻量客户端；大分段请用 patch_stream）。"""
+        with self.lock:
+            lk = self._upload_lock(uid)
+        with lk:
+            with self.lock:
+                up = self.registry["uploads"].get(uid)
+                if up is None:
+                    if uid in self.registry["versions"]:
+                        raise Conflict("该上传已完成发布", 409)
+                    raise NotFound(f"upload {uid} 不存在", 404)
+                confirmed = up["offset"]
+            if offset < confirmed:
+                raise Conflict(
+                    f"偏移 {offset} 落后于已确认进度 {confirmed}", 409)
+            if offset > confirmed:
+                raise Conflict(
+                    f"偏移 {offset} 超过已确认进度 {confirmed}，请从该偏移续传", 409)
+            if not data:
+                return {"offset": confirmed, "duplicate": False}
+            # 复用流式路径，保证两条路径的崩溃/故障语义完全一致。
+            self._stream_into_part(uid, confirmed, iter([data]), len(data))
+            with self.lock:
+                return {"offset": self.registry["uploads"][uid]["offset"],
+                        "duplicate": False}
+
+    def patch_stream(self, uid: str, offset: int, reader, length: int) -> dict:
+        """流式追加一段：reader 产出原始字节块，全程只持有该上传自己的锁。
+
+        - 偏移必须严格等于已确认偏移，否则 409 且不碰任何字节；
+        - 收短（实际字节少于 length）或写盘故障：已写入的未确认尾巴立即
+          截断回已确认偏移，registry 不改，HEAD 仍报原偏移，可原样重传整段；
+        - 完整收齐并 fsync 后才原子更新 registry 确认新偏移。
+        调用方在异常后必须关闭连接（本连接上已无可同步的剩余字节）。
+        """
         with self.lock:
             up = self.registry["uploads"].get(uid)
             if up is None:
@@ -228,23 +294,107 @@ class LocalStore:
                     raise Conflict("该上传已完成发布", 409)
                 raise NotFound(f"upload {uid} 不存在", 404)
             confirmed = up["offset"]
-            if offset < confirmed:
-                raise Conflict(
-                    f"偏移 {offset} 落后于已确认进度 {confirmed}", 409)
-            if offset == confirmed:
-                if not data:
-                    return {"offset": confirmed, "duplicate": False}
-                part = self._part_path(uid)
-                with open(part, "ab") as fh:
-                    fh.write(data)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                up["offset"] = confirmed + len(data)
-                self._save_locked()
-                return {"offset": up["offset"], "duplicate": False}
-            # offset > confirmed：重传了尚未被服务端确认的区间，拒绝。
+            lk = self._upload_lock(uid)
+        if offset < confirmed:
+            raise Conflict(
+                f"偏移 {offset} 落后于已确认进度 {confirmed}", 409)
+        if offset > confirmed:
             raise Conflict(
                 f"偏移 {offset} 超过已确认进度 {confirmed}，请从该偏移续传", 409)
+        if length == 0:
+            return {"offset": confirmed, "duplicate": False}
+
+        with lk:
+            # 拿到上传锁后在锁内复核一次：并发 PATCH 可能已把偏移推进。
+            with self.lock:
+                up = self.registry["uploads"].get(uid)
+                if up is None:
+                    if uid in self.registry["versions"]:
+                        raise Conflict("该上传已完成发布", 409)
+                    raise NotFound(f"upload {uid} 不存在", 404)
+                confirmed = up["offset"]
+            if offset != confirmed:
+                raise Conflict(
+                    f"偏移 {offset} 与已确认进度 {confirmed} 不一致，"
+                    "请按 HEAD 偏移重传", 409)
+            self._stream_into_part(uid, confirmed, reader, length)
+            with self.lock:
+                return {"offset": self.registry["uploads"][uid]["offset"],
+                        "duplicate": False}
+
+    def _stream_into_part(self, uid: str, confirmed: int,
+                          reader, length: int) -> None:
+        """把 reader 的 length 字节追加进 part，全程不持 self.lock。
+
+        任何失败都把 part 截断回 confirmed，已确认字节永不被改写。
+        """
+        part = self._part_path(uid)
+        written = 0
+        fail_after = self.faults.get("patch_fail_after")
+        fh = open(part, "ab")
+        try:
+            while written < length:
+                chunk = next(reader)
+                if not chunk:
+                    continue
+                if fail_after is not None and written > fail_after:
+                    # 已写入 fail_after 字节后模拟磁盘写失败：
+                    # 故障一次性，触发后清除，便于客户端重试。
+                    with self.lock:
+                        self.faults["patch_fail_after"] = None
+                    raise WriteFault(
+                        f"写盘故障注入：在写入 {written} 字节后失败，"
+                        "未确认尾巴将被丢弃", 507)
+                fh.write(chunk)
+                written += len(chunk)
+                if written > length:
+                    # reader 产出的字节超出声明长度：按协议错误处理并回滚。
+                    raise ShortBody("请求体超过声明的 Content-Length", 400)
+            fh.flush()
+            os.fsync(fh.fileno())
+        except StopIteration:
+            # reader 提前耗尽 => 请求体收短。
+            pass
+        except OSError as exc:
+            self._rollback_part(fh, part, confirmed)
+            raise WriteFault(f"写盘失败: {exc}", 507)
+        except StoreError:
+            # ShortBody / WriteFault：统一丢弃未确认尾巴后再向上抛。
+            self._rollback_part(fh, part, confirmed)
+            raise
+        finally:
+            fh.close()
+
+        if written < length:
+            self._truncate_part(part, confirmed)
+            raise ShortBody(
+                f"请求体收短：声明 {length} 字节，实收 {written} 字节；"
+                "已确认偏移不变，请从原偏移重传整段", 400)
+
+        # 数据已 fsync，现在才原子确认新偏移。
+        with self.lock:
+            up = self.registry["uploads"].get(uid)
+            if up is None or up["offset"] != confirmed:
+                # 极端情况下上传被恢复流程重置：以 registry 为准截断。
+                self._truncate_part(part, up["offset"] if up else 0)
+                raise Conflict("上传状态已变化，请重新查询偏移", 409)
+            up["offset"] = confirmed + length
+            self._save_locked()
+
+    @staticmethod
+    def _truncate_part(part: str, size: int) -> None:
+        with open(part, "r+b") as fh:
+            fh.truncate(size)
+            fh.flush()
+            os.fsync(fh.fileno())
+
+    def _rollback_part(self, fh, part: str, confirmed: int) -> None:
+        try:
+            fh.flush()
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
+        self._truncate_part(part, confirmed)
 
     def complete_upload(self, uid: str) -> dict:
         with self.lock:
@@ -256,47 +406,56 @@ class LocalStore:
                             "size": ver["size"], "reused": True}
                 raise NotFound(f"upload {uid} 不存在", 404)
 
-            part = self._part_path(uid)
-            size = os.path.getsize(part)
-            if size != up["offset"]:
-                raise Conflict("上传数据与已确认长度不一致", 409)
+            # 同一上传正在接收 PATCH 时拒绝发布：结果未定前不能发布。
+            # 非阻塞尝试该上传自己的锁，拿不到说明流式写入正在进行。
+            lk = self._upload_lock(uid)
+            if not lk.acquire(blocking=False):
+                raise Conflict("该上传正在接收数据，结果未定，暂不能发布", 409)
+            try:
+                part = self._part_path(uid)
+                size = os.path.getsize(part)
+                if size != up["offset"]:
+                    raise Conflict("上传数据与已确认长度不一致", 409)
 
-            # 切块到暂存目录，逐块 fsync。
-            tmp_dir = self._tmp_upload_dir(uid)
-            os.makedirs(tmp_dir, exist_ok=True)
-            digest = hashlib.sha256()
-            nblocks = 0
-            with open(part, "rb") as src:
-                while True:
-                    chunk = src.read(BLOCK_SIZE)
-                    if not chunk:
-                        break
-                    bp = os.path.join(tmp_dir, f"{nblocks:06d}")
-                    with open(bp, "wb") as dst:
-                        dst.write(chunk)
-                        dst.flush()
-                        os.fsync(dst.fileno())
-                    digest.update(chunk)
-                    nblocks += 1
+                # 切块到暂存目录，逐块 fsync。
+                tmp_dir = self._tmp_upload_dir(uid)
+                os.makedirs(tmp_dir, exist_ok=True)
+                digest = hashlib.sha256()
+                nblocks = 0
+                with open(part, "rb") as src:
+                    while True:
+                        chunk = src.read(BLOCK_SIZE)
+                        if not chunk:
+                            break
+                        bp = os.path.join(tmp_dir, f"{nblocks:06d}")
+                        with open(bp, "wb") as dst:
+                            dst.write(chunk)
+                            dst.flush()
+                            os.fsync(dst.fileno())
+                        digest.update(chunk)
+                        nblocks += 1
 
-            # 原子 rename 进 blobs，再更新 registry —— 版本在这之后一次性可见。
-            final_dir = os.path.join(self.blobs_dir, uid)
-            os.replace(tmp_dir, final_dir)
-            _fsync_dir(self.blobs_dir)
+                # 原子 rename 进 blobs，再更新 registry —— 版本在这之后一次性可见。
+                final_dir = os.path.join(self.blobs_dir, uid)
+                os.replace(tmp_dir, final_dir)
+                _fsync_dir(self.blobs_dir)
 
-            name = up["object"]
-            self.registry["versions"][uid] = {
-                "vid": uid,
-                "object": name,
-                "size": size,
-                "blocks": nblocks,
-                "sha256": digest.hexdigest(),
-                "retired": False,
-            }
-            self.registry["objects"].setdefault(name, {})["current"] = uid
-            self.registry["uploads"].pop(uid, None)
-            # tokens 保留 uid 映射，使发布重试能找回原版本。
-            self._save_locked()
+                name = up["object"]
+                self.registry["versions"][uid] = {
+                    "vid": uid,
+                    "object": name,
+                    "size": size,
+                    "blocks": nblocks,
+                    "sha256": digest.hexdigest(),
+                    "retired": False,
+                }
+                self.registry["objects"].setdefault(name, {})["current"] = uid
+                self.registry["uploads"].pop(uid, None)
+                # tokens 保留 uid 映射，使发布重试能找回原版本。
+                self._save_locked()
+            finally:
+                self.upload_locks.pop(uid, None)
+                lk.release()
 
             os.unlink(part)
             _fsync_dir(self.uploads_dir)

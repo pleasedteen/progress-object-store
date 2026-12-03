@@ -44,7 +44,7 @@ PYTHONPATH=/opt/labstore python3 -P -m labstore --data-dir /var/lib/labstore
 |---|---|---|
 | POST | `/objects/<name>/uploads` | 创建上传，必带 `Idempotency-Key`。同 key 重试返回原 `uid`（已发布则带原 `version`） |
 | HEAD | `/uploads/<uid>` | 查已确认进度，响应头 `Upload-Offset` |
-| PATCH | `/uploads/<uid>` | 追加一段。请求头 `Upload-Offset` 必须**等于当前已确认偏移**；body 为原始字节。响应头回写新的绝对偏移 |
+| PATCH | `/uploads/<uid>` | 追加一段。请求头 `Upload-Offset` 必须**等于当前已确认偏移**；body 为原始字节，按 64 KiB 流式落盘（单请求 64 MiB 也不整段进内存）。响应头回写新的绝对偏移 |
 | POST | `/uploads/<uid>/complete` | 切块、落盘、原子发布为新版本；重试返回同一版本（`"reused": true`） |
 
 分段上传的幂等/恢复语义：
@@ -52,9 +52,18 @@ PYTHONPATH=/opt/labstore python3 -P -m labstore --data-dir /var/lib/labstore
 - `Upload-Offset == 已确认偏移`：接受并追加，fsync 后才更新进度。
 - `Upload-Offset < 已确认偏移`：`409` 拒绝，不追加、不改写任何已确认字节。
 - `Upload-Offset > 已确认偏移`：`409` 拒绝，要求从已确认偏移续传。
+- **请求体收短**（实际字节少于 `Content-Length`）：`400`，已写入的未确认
+  尾巴立即截断回已确认偏移，registry 不动；客户端从原偏移重传整段即可。
+- **部分写盘失败**（含 `POST /admin/faults` 注入的本地可控故障，返回 `507`）：
+  同样只回滚未确认尾巴，已确认偏移与字节不变，故障一次性、重试即恢复。
+- PATCH 在**锁外流式写盘**，只占该上传自己的一把锁：一个 64 MiB 传输进行中，
+  既不阻塞别的对象的上传/发布，也不阻塞本上传的 `HEAD`；但同一上传
+  在结果未定前调用 complete 会得到 `409`。
 - 进程在 PATCH 途中被杀：已 fsync 的字节保留，未确认的尾巴重启时截断；
-  客户端 `HEAD` 查偏移后续传即可。
+  客户端 `HEAD` 查偏移后续传即可（`SIGKILL` 硬中断同样适用）。
 - 发布完成的瞬间版本才整体可见；同 `Idempotency-Key` 的重复发布永远返回同一版本号。
+  即使 complete 的响应丢失，按旧偏移重传（PATCH）也会被 `409` 拒绝，
+  已提交内容不可改动。
 
 ### 3.2 下载会话
 
@@ -83,6 +92,7 @@ PYTHONPATH=/opt/labstore python3 -P -m labstore --data-dir /var/lib/labstore
 | POST | `/gc[?delay=<秒>]` | 跑一轮空间回收；`delay` 给每块之间加延迟，便于制造中断 |
 | GET | `/admin/usage` | 数据目录真实磁盘占用（按 `st_blocks*512` 统计） |
 | GET | `/admin/state` | 状态摘要（对象/版本/上传/会话） |
+| POST | `/admin/faults` | 本地可控故障注入，body `{"patch_fail_after": <字节数|null>}`：下一次 PATCH 写入超过该字节数后模拟写盘失败（`507`），仅内存态、重启即失效 |
 | GET | `/healthz` | 存活探针 |
 
 回收规则：
@@ -96,17 +106,25 @@ PYTHONPATH=/opt/labstore python3 -P -m labstore --data-dir /var/lib/labstore
 
 ## 4. 自测
 
-一条命令，自带 64 MiB 不可压缩数据和可控故障（真实 `SIGTERM` 杀进程两次），
-约 3 秒完成、上限 80 秒：
+一条命令跑完全部场景（真实 `SIGTERM`/`SIGKILL` 杀进程、可控写盘故障），
+上限 80 秒，实测约 25 秒：
 
 ```bash
-python3 tests/selftest.py
+python3 tests/run_all.py        # = selftest.py + acceptance_upload.py
 ```
 
-覆盖：分段上传中途杀进程与续传、陈旧偏移重传拒绝、幂等发布、版本隔离、
-确认只向前、GC 与流式读取/上传并行、GC 中途杀进程后游标续做，以及验收场景
-（64 MiB 旧版退役、两会话确认 48/56 MiB、1 MiB 新版替换后
-数据目录真实占用 ≤ 20 MiB，两个会话逐字节读完未确认后缀）。
+- `tests/selftest.py`：分段上传中途杀进程与续传、陈旧偏移重传拒绝、幂等发布、
+  版本隔离、确认只向前、GC 与流式读取/上传并行、GC 中途杀进程后游标续做，
+  以及 GC 验收场景（64 MiB 旧版退役、两会话确认 48/56 MiB、1 MiB 新版替换后
+  数据目录真实占用 ≤ 20 MiB，两个会话逐字节读完未确认后缀）。
+- `tests/acceptance_upload.py`：**单个 PATCH 承载 64 MiB** 正常提交并核对
+  服务进程峰值驻留内存相对空闲的增量 **≤ 16 MiB**（50 Hz 采样 `/proc` VmRSS）；
+  短请求体（`400`）、注入式部分写盘失败（`507`）后偏移不动并可从原偏移重传；
+  接收期间 `HEAD` 只报已确认偏移、同一上传禁发布而其他对象照常发布；
+  原子发布、重复完成返回原版本、complete 响应丢失后重试不改已提交内容；
+  `SIGKILL` 硬中断重启后续传，最终两个 64 MiB 版本按长度与全部字节
+  （SHA-256 + 分块 GET 全量比对）核对一致。
+
 失败时保留临时数据目录并打印路径。
 
 ## 5. 客户端最小示例
@@ -117,7 +135,10 @@ python3 tests/selftest.py
 ## 6. 设计边界
 
 - 单机、回环、无鉴权；面向采集/分析程序的本地协作，不做复制与多机一致性。
-- 并发模型：线程化 HTTP + 单把状态锁（粒度只覆盖元数据与 registry 写），
-  字节流式传输在锁外进行。
+- 并发模型：线程化 HTTP + 单把元数据锁（只覆盖 registry 读写，粒度很小）；
+  上传字节按 64 KiB 流式落盘、下载按块流式发送，均在元数据锁外进行，
+  上传另持每上传一把的写锁防止同 uid 并发 PATCH 交叉。
+- 内存边界：服务端从不在内存中聚合整个请求体，64 MiB 单 PATCH 的驻留增量
+  只与流式块大小（64 KiB）及网络缓冲有关，验收实测峰值增量约 2–3 MiB。
 - 单个版本按 1 MiB 块存放，回收粒度同为 1 MiB；
   块数即文件数，64 MiB 版本约 64 个文件，避免大文件重写。

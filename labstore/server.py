@@ -73,13 +73,31 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _error(self, exc: StoreError):
-        self._json_response(exc.status, {"error": str(exc)})
+        # 请求体可能已经部分读取、连接上还有未同步的剩余字节，
+        # 出错后强制关闭该连接，避免下一请求的解析状态被污染。
+        self.close_connection = True
+        self._json_response(exc.status, {"error": str(exc)},
+                            {"Connection": "close"})
 
     def _read_body(self) -> bytes:
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0:
             return b""
         return self.rfile.read(length)
+
+    def _body_reader(self, length: int, block: int = 64 * 1024):
+        """按小块惰性产出请求体，整个 64 MiB 请求的驻留增量只与块大小有关。
+
+        客户端提前断流时生成器自然耗尽（StopIteration），
+        存储层据此识别为「请求体收短」并回滚未确认尾巴。
+        """
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(min(block, remaining))
+            if not chunk:
+                return
+            remaining -= len(chunk)
+            yield chunk
 
     def _header_int(self, name: str, required: bool = True):
         raw = self.headers.get(name)
@@ -140,6 +158,9 @@ class _Handler(BaseHTTPRequestHandler):
 
             if method == "GET" and path == "/admin/state":
                 return self._json_response(200, self.store.snapshot())
+
+            if method == "POST" and path == "/admin/faults":
+                return self._set_fault()
 
             # 对象名允许含 "/"，因此用前缀/后缀匹配而不是固定段数。
             if method == "POST" and parts and parts[0] == "objects" \
@@ -215,8 +236,11 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _patch_upload(self, uid: str):
         offset = self._header_int("Upload-Offset")
-        data = self._read_body()
-        info = self.store.patch_upload(uid, offset, data)
+        length = int(self.headers.get("Content-Length") or 0)
+        # 流式写入：64 MiB 的请求体也只按 64 KiB 块经过内存，
+        # 服务进程峰值驻留内存不会随请求体大小线性增长。
+        info = self.store.patch_stream(
+            uid, offset, self._body_reader(length), length)
         self._empty_response(204, {"Upload-Offset": info["offset"]})
 
     def _complete_upload(self, uid: str):
@@ -260,6 +284,23 @@ class _Handler(BaseHTTPRequestHandler):
         offset = self._header_int("Confirm-Offset")
         info = self.store.confirm_session(sid, offset)
         self._json_response(200, info)
+
+    def _set_fault(self):
+        """本地可控故障注入，仅用于离线演练，状态只在内存、重启即失效。
+
+        body: {"patch_fail_after": <字节数|null>}
+        下一次 PATCH 写入达到该字节数后模拟写盘失败（507），触发一次后自动清除。
+        """
+        raw = self._read_body()
+        try:
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+        except (ValueError, UnicodeDecodeError):
+            raise StoreError("故障配置必须是 JSON 对象", 400)
+        value = payload.get("patch_fail_after")
+        if value is not None:
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise StoreError("patch_fail_after 必须是非负整数或 null", 400)
+        return self._json_response(200, self.store.set_fault(value))
 
     def _run_gc(self, qs: dict):
         delay = 0.0
